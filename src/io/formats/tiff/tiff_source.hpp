@@ -25,7 +25,7 @@ struct TiffSource : public ImageSource {
 
     std::expected<void, enim::Error> open(const std::filesystem::path& path) override;
     const ImageInfo& info() const override { return this->image_info; }
-    FormatCaps caps() const override { return {.raw_mappable = this->raw, .gpu_decodable = false, .streamable = this->streamable}; }
+    FormatCaps caps() const override { return {.raw_mappable = this->raw, .streamable = this->streamable}; }
     /// @brief The file header and the raw bytes of the image's IFD: size, layout, compression, strip/tile offsets.
     std::span<const std::uint8_t> header_bytes() const override { return this->header; }
     std::span<const std::uint8_t> mapped_pixels() override;

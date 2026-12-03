@@ -1,7 +1,6 @@
 #include "fast_renderer.hpp"
 
 #include <algorithm>
-#include <string>
 
 #include <plog/Log.h>
 
@@ -32,9 +31,8 @@ std::expected<void, enim::Error> FastRenderer::init() {
         return this->start_gpu_convert();
     case FastStrategy::StreamUpload:
         return this->start_stream_upload();
-    default:
-        return make_error(ImageLoadError, std::string("Fast mode strategy not implemented yet: ") + to_string(this->plan.fast));
     }
+    return make_error(ImageLoadError, "Invalid fast mode strategy");
 }
 
 std::expected<void, enim::Error> FastRenderer::upload_direct() {
@@ -162,7 +160,7 @@ std::expected<void, enim::Error> FastRenderer::start_gpu_convert() {
         return make_error(ImageLoadError, "A single image row exceeds the GPU convert staging buffer");
 
     Vec2i size{static_cast<std::int32_t>(info.width), static_cast<std::int32_t>(info.height)};
-    auto pass_result = job->pass.init_raw(this->plan.texture, size, this->plan.display);
+    auto pass_result = job->pass.init(this->plan.texture, size, this->plan.display);
     if (!pass_result)
         return pass_result;
     job->band.allocate(job->rows_per_band * layout.stride);
@@ -186,7 +184,7 @@ void FastRenderer::convert_next_band() {
     std::span<const std::uint8_t> bytes = this->source->mapped_pixels().subspan(job.next_row * stride, rows * stride);
 
     job.band.upload(0, bytes);
-    job.pass.from_raw_band(job.band, info.layout, job.next_row, rows);
+    job.pass.convert_band(job.band, info.layout, job.next_row, rows);
     job.next_row += rows;
 
     if (GLenum err = glGetError(); err != GL_NO_ERROR)

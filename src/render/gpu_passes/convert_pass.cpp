@@ -12,12 +12,11 @@ ConvertPass::~ConvertPass() {
     glDeleteProgram(this->program);
 }
 
-std::expected<void, enim::Error> ConvertPass::init_raw(const TextureFormat& dst, Vec2i size, const DisplayParams& display) {
+std::expected<void, enim::Error> ConvertPass::init(const TextureFormat& dst, Vec2i size, const DisplayParams& display) {
     auto program_result = link_program({fullscreen_vert_shader}, {glsl_version, raw_fetch_glsl, convert_glsl, convert_raw_frag_shader});
     if (!program_result)
         return std::unexpected(program_result.error());
     this->program = program_result.value();
-    this->display = display;
 
     this->texture = Texture::create(dst, size);
     this->texture.allocate();
@@ -47,7 +46,7 @@ std::expected<void, enim::Error> ConvertPass::init_raw(const TextureFormat& dst,
     return {};
 }
 
-void ConvertPass::from_raw_band(const RawBuffer& band, const PixelLayout& src, std::size_t first_row, std::size_t rows) {
+void ConvertPass::convert_band(const RawBuffer& band, const PixelLayout& src, std::size_t first_row, std::size_t rows) {
     const auto height = static_cast<std::size_t>(this->texture.size.y);
 
     glUseProgram(this->program);

@@ -10,7 +10,6 @@ const char* to_string(FastStrategy strategy) {
     switch (strategy) {
     case FastStrategy::DirectUpload: return "DirectUpload";
     case FastStrategy::GpuConvert: return "GpuConvert";
-    case FastStrategy::GpuDecode: return "GpuDecode";
     case FastStrategy::StreamUpload: return "StreamUpload";
     }
     return "?";
@@ -28,31 +27,25 @@ LoadPlan make_plan(const ImageInfo& info, const FormatCaps& caps, const GpuLimit
 
     TextureFormat tex = choose_texture_format(info.layout, plan.display);
 
-    if (caps.raw_mappable)
-        plan.fast = settings.force_stream_upload ? FastStrategy::StreamUpload
-                    : direct_upload_params(info.layout, info.width, tex, plan.display) && !settings.force_gpu_convert
-                        ? FastStrategy::DirectUpload
-                        : FastStrategy::GpuConvert;
-    else if (caps.gpu_decodable)
-        plan.fast = FastStrategy::GpuDecode;
-    else
+    if (!caps.raw_mappable || settings.force_stream_upload)
         plan.fast = FastStrategy::StreamUpload;
+    else if (settings.force_gpu_convert || !direct_upload_params(info.layout, info.width, tex, plan.display))
+        plan.fast = FastStrategy::GpuConvert;
+    else
+        plan.fast = FastStrategy::DirectUpload;
 
     // FBO targets can't be RGB
-    if (plan.fast == FastStrategy::GpuConvert || plan.fast == FastStrategy::GpuDecode)
+    if (plan.fast == FastStrategy::GpuConvert)
         tex = renderable(tex);
     // the CPU converter maps the range to [0, 1], like the GPU convert pass
     else if (plan.fast == FastStrategy::StreamUpload)
         tex = unsigned_normalized(tex);
 
-    std::size_t tex_bytes = info.width * info.height * tex.bytes_per_pixel() * 4 / 3; // + mip chain
-    std::size_t transient_bytes = 0;
-    plan.band_bytes = gpu_convert_band_bytes(gpu);
-    if (plan.fast == FastStrategy::GpuConvert)
-        transient_bytes = std::min(plan.band_bytes, info.layout.stride * info.height);
-    else if (plan.fast == FastStrategy::GpuDecode)
-        transient_bytes = 2 * info.width * info.height * tex.bytes_per_pixel(); // encoded + decoded, upper bound
-    plan.fast_bytes = tex_bytes + transient_bytes;
+    plan.fast_bytes = info.width * info.height * tex.bytes_per_pixel() * 4 / 3; // + mip chain
+    if (plan.fast == FastStrategy::GpuConvert) {
+        plan.band_bytes = gpu_convert_band_bytes(gpu);
+        plan.fast_bytes += std::min(plan.band_bytes, info.layout.stride * info.height);
+    }
 
     bool fast = info.width <= gpu.max_texture_size
              && info.height <= gpu.max_texture_size

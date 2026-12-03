@@ -15,7 +15,7 @@ struct PngSource : public ImageSource {
     std::expected<void, enim::Error> open(const std::filesystem::path& path) override;
     const ImageInfo& info() const override { return this->image_info; }
     /// @brief Interlaced (Adam7) images are not streamable: no row is final before the 6th of the 7 passes.
-    FormatCaps caps() const override { return {.raw_mappable = false, .gpu_decodable = false, .streamable = !this->interlaced}; }
+    FormatCaps caps() const override { return {.streamable = !this->interlaced}; }
     /// @brief From the signature to the header of the first IDAT chunk: IHDR, PLTE, tRNS and the other chunks before it.
     std::span<const std::uint8_t> header_bytes() const override;
     /// @brief Emits bands of rows top to bottom. Interlaced images are decoded whole into a temporary buffer first,

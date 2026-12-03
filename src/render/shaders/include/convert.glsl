@@ -1,5 +1,5 @@
 // Channel selection, depth conversion and range: one source pixel -> one display texel.
-// The input variant defines source_channel(c): the stored value of channel c of the current pixel.
+// The convert shader defines source_channel(c) to read the stored value of channel c of the current pixel.
 
 uniform ivec4 channel_map;  // source channel per texel channel, -1 = constant
 uniform vec4 constant_value;

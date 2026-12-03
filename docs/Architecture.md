@@ -9,7 +9,6 @@
     - [Strategies](#strategies)
     - [GPU conversion of raw bytes (`GpuConvert`)](#gpu-conversion-of-raw-bytes-gpuconvert)
     - [CPU conversion (`StreamUpload`)](#cpu-conversion-streamupload)
-    - [GPU-decoded formats](#gpu-decoded-formats)
     - [Mipmaps](#mipmaps)
   - [Normal mode](#normal-mode)
     - [Pyramid file](#pyramid-file)
@@ -39,10 +38,8 @@ The size determines if the image is read in fast mode or normal mode:
 
 After determining which mode to use, the next step is to choose the strategy on how to read the image efficiently based on its format:
 - in Fast mode:
-  - if the format is uncompressed: memory map the image and bind it directly to the GPU memory.
-  - if it's encoded:
-    - if the format can be decoded directly by the GPU (e.g., block-compressed formats): copy the encoded buffer into the GPU, a decode fragment shader runs once and writes the decoded image into an FBO, then rendering reads the decoded image (no decoding while rendering).
-    - if the format cannot be decoded directly by the GPU: decode in chunks and upload each chunk to the GPU as it becomes available, the user will see the image progressively rendered.
+  - if the pixels can be memory-mapped: upload them directly when OpenGL supports their layout, or upload bands of raw bytes for GPU conversion.
+  - otherwise: decode on the CPU and upload rows as they become available so the image appears progressively.
 - in Normal mode:
   1. if the image is encoded:
      - decode on disk the entire image (level 0 of the pyramid).
@@ -50,7 +47,7 @@ After determining which mode to use, the next step is to choose the strategy on 
   3. while is decoding (if compressed) or computing the pyramid, the CPU view sampler subsamples the image for rendering reading only random averaged pixels of the level 0 image, the user will see an artifacted preview of the image while the full resolution image is being prepared by tiles as they become available.
 
 In both modes the final fragment shader only samples a texture, so rendering gets hardware filtering (and mipmaps in fast mode). The texture is display-ready: channel selection and bit depth conversion are done once, before rendering:
-- in Fast mode, after decoding: by a conversion fragment shader (FBO to FBO) for GPU-decoded formats, or by the CPU for formats decoded on the CPU. Uncompressed images whose layout OpenGL can upload directly (`glTexImage2D`/`glTexSubImage2D`) need no conversion at all; the other uncompressed images are uploaded raw into a buffer texture and converted by a fragment shader into an FBO, whose texture is then used for rendering.
+- In fast mode, `GpuConvert` uses a fragment shader to convert a buffer texture into the display texture, and `StreamUpload` converts decoded rows on the CPU before uploading them. `DirectUpload` uses the source layout as is.
 - in Normal mode, by the CPU view sampler while it produces the tiles.
 
 The texture keeps the original bit depth whenever OpenGL has a filterable texture format for it (8 and 16 bit integer, 16 and 32 bit float), and only the channels that are displayed (MONO, MONO+ALPHA, RGB or RGBA).
@@ -69,7 +66,7 @@ The texture keeps the original bit depth whenever OpenGL has a filterable textur
 >   - `TiffSource`: libtiff with every codec except JBIG, strips and tiles, every photometric interpretation, bit depth and sample format. Uncompressed contiguous images are raw-mappable; the others are decoded in parallel, streamed.
 >   - `WebpSource`: libwebp, lossy (with alpha) and lossless, streamed through the incremental decoder; animations show their first frame.
 > - **Fast mode:** `FastRenderer` with the `DirectUpload`, `GpuConvert` and `StreamUpload` strategies.
->   - `GpuConvert`: `RawBuffer`, `Framebuffer`, `ConvertPass` raw variant; swizzle.
+>   - `GpuConvert`: `RawBuffer`, `Framebuffer`, `ConvertPass` and swizzle.
 >   - `StreamUpload`: `PixelConverter`, `UploadQueue`, `TextureUploadSink` and `core/wakeup`. The decode thread is owned by the renderer for now, not by a `Loader` session.
 >   - Mipmaps built progressively by `MipmapBuilder` after loading.
 > - **Normal mode**, for both uncompressed and CPU-decoded sources:
@@ -84,8 +81,6 @@ The texture keeps the original bit depth whenever OpenGL has a filterable textur
 > - **Version:** `--version` prints `ENIM_VERSION` (`major.minor.patch`), written into the generated `version.hpp` at every build (see Directory layout).
 >   - `major.minor` come from the last `X.Y.0` git tag, `patch` is the number of commits since it.
 >   - A new minor or major version is a new `X.Y.0` tag; the patch is automatic.
->
-> **Next:** `GpuDecode` (with `ConvertPass::init_texture`).
 
 ## Pipeline
 
@@ -95,7 +90,6 @@ The texture keeps the original bit depth whenever OpenGL has a filterable textur
 │uncompressed, GL-uploadable layout ── mmap ── glTexSubImage2D ──────────────►│
 │uncompressed, other layout ── mmap ── buffer texture ── convert pass (bands)►│ display texture  ──► image shader
 │CPU-decoded ── decoder ── CPU convert ── glTexSubImage2D (progressive) ─────►│ (+ mipmaps, opt.)    (sample)
-│GPU-decoded ── encoded upload ── decode pass ── [convert pass] ─────────────►│
 └─────────────────────────────────────────────────────────────────────────────┘
 
  NORMAL MODE                                            (per view)                    (every frame)
@@ -105,7 +99,7 @@ The texture keeps the original bit depth whenever OpenGL has a filterable textur
 
 - The **display texture** is the only thing the image shader reads. Its format comes from `choose_texture_format()` (below).
 - The **image shader** is the current one: it maps the screen to texture coordinates with the `ViewTransform` and samples. Magnification uses `GL_NEAREST` (pixels stay sharp when zoomed in), minification uses `GL_LINEAR_MIPMAP_LINEAR` in fast mode (once the mip chain is built) and `GL_LINEAR` in normal mode.
-- There is a single draw pass. It runs when the view changes or new data reaches the GPU. The decode and convert passes run once at load time and never while rendering.
+- The image shader draws when the view changes or new data reaches the GPU. The convert pass runs during loading.
 
 On the CPU side, every loading strategy is the same pipeline with different pieces plugged in:
 
@@ -197,7 +191,6 @@ Anything else (more than 4 channels, `Unused` in the middle, U32, unsupported pa
 enum class FastStrategy {
     DirectUpload, // uncompressed, GL-uploadable layout: glTexSubImage2D straight from the mmap
     GpuConvert,   // uncompressed, other layout: mmap bands → buffer texture → convert pass → FBO texture
-    GpuDecode,    // encoded upload → decode pass → optional convert pass → texture
     StreamUpload, // CPU decoder → CPU convert → glTexSubImage2D, progressive
 };
 ```
@@ -209,7 +202,7 @@ For uncompressed sources GL can't read directly, the raw bytes go to the GPU unc
 1. The display texture is allocated with the display `TextureFormat` and attached to an FBO.
 2. The source is processed in **bands of rows**. For each band:
    - its bytes are copied from the mmap into a staging `RawBuffer` with `glBufferSubData` (orphaning the buffer between bands to avoid stalls);
-   - the convert shader's **raw-buffer variant** draws the band's rows into the FBO (viewport limited to the band). Each fragment reads its pixel's bytes with `fetch_bytes`, decodes the samples (`read_sample`: sample type, endianness, stride and row order come from uniforms), then applies channel selection, depth conversion and range.
+   - the convert shader draws the band's rows into the FBO (viewport limited to the band). Each fragment reads its pixel's bytes with `fetch_bytes`, decodes the samples (`read_sample`: sample type, endianness, stride and row order come from uniforms), then applies channel selection, depth conversion and range.
 3. When the last band is done, the staging buffer is freed and the FBO's texture is the display texture (the mip chain is built then).
 
 The band size is the smaller of a staging budget (e.g. 64 MB) and `GL_MAX_TEXTURE_BUFFER_SIZE × 4` bytes, so the buffer limit never constrains the image size and the temporary memory stays small. The main thread draws between bands, so the image appears progressively. Changing the display parameters re-runs the bands from the mmap, which is cheap.
@@ -221,13 +214,23 @@ struct RawBuffer {                  // GL buffer + buffer texture view (GL_R32UI
     void upload(std::size_t offset, std::span<const std::uint8_t> data); // glBufferSubData
     GLuint texture() const;
 };
+
+// render/gpu_passes/convert_pass.hpp
+struct ConvertPass {
+    std::expected<void, Error> init(const TextureFormat& dst, Vec2i size, const DisplayParams& display);
+    void convert_band(const RawBuffer& band, const PixelLayout& src, std::size_t first_row, std::size_t rows);
+    const Texture& target() const; // drawn while bands arrive
+    Texture finish();              // releases the FBO and the program
+};
 ```
 
 `R32UI` rather than `R8UI`: the limit counts texels, so 4-byte texels give 4× the byte capacity. `shaders/include/raw_fetch.glsl` provides `fetch_bytes(addr, n)` (reads one or two words and shifts, so stride and sample offsets need no alignment) and `read_sample(addr, sample_type, big_endian) → float` (`uintBitsToFloat` for F32, manual half→float for F16, since GLSL 3.30 has no `unpackHalf2x16`).
 
+The FBO formats must be color-renderable. GL 3.3 does not guarantee that for 3-channel or SNORM formats, so `renderable()` turns RGB into RGBA and SNORM into UNORM of the same depth. The conversion maps `range` to [0, 1]. The convert shader is built from `#version`, the include files, then the pass body.
+
 ### CPU conversion (`StreamUpload`)
 
-For formats only the CPU can decode (today QOI, JPEG, PNG, WebP and compressed or converted TIFF). The image appears progressively, top to bottom:
+This strategy handles sources that require CPU decoding, including QOI, JPEG, PNG, WebP and compressed or converted TIFF. The image appears progressively as decoded rows arrive:
 
 1. The display texture is created as for the other strategies (level 0 and mip storage allocated, render target set up while empty), then cleared to transparent so rows not decoded yet show the background.
 2. A **decode thread** (`std::jthread`) runs `ImageSource::decode()` into a `TextureUploadSink`. For each chunk of rows (64 for QOI) the sink converts them with the `PixelConverter` into the texture's layout, on that thread, and pushes the band to the `UploadQueue`, then wakes the main thread (`wake_main_thread()` → `RGFW_stopCheckEvents`). Bottom-up sources are written reversed, so the texture is always top-down.
@@ -264,36 +267,6 @@ using BandQueue = UploadQueue<UploadBand>;             // fast mode; normal mode
 - **`PixelConverter`:** the U8 source with the default range (every 8-bit format) is a channel shuffle. Everything else goes through a general per-sample path: read (any `SampleType`, byte swap), map `range` to [0, 1], write U8/U16 (clamped), F16 (float→half) or F32 (not clamped, for HDR). SNORM textures are replaced by UNORM for this strategy (`unsigned_normalized()`), like `GpuConvert`, since the range is mapped to [0, 1]. It is also meant for the `ViewSampler` (normal mode).
 - **`loading()`** is true only while bands are queued (or the result wasn't taken yet), so the window loop sleeps between bands. The window checks `loading()` again after waiting, since the decode thread is what woke it.
 - **Debug:** `--force-stream-upload` decodes uncompressed BMPs through `BmpSource::decode()` and this path, which exercises the converter on BGR/BGRX/BGRA/ARGB and bottom-up rows.
-
-### GPU-decoded formats
-
-Formats where every block can be decoded independently (block-compressed: BCn, ETC2, ASTC, ...):
-
-1. **Upload the encoded data.**
-   - Formats the hardware supports natively (BCn on desktop GL): `glCompressedTexImage2D`. The hardware decodes while sampling, so this is already a decoded texture.
-   - Other block formats: the encoded blocks are uploaded into an integer texture with one texel per block (`RGBA32UI` for 16-byte blocks, `RG32UI` for 8-byte blocks). A per-codec **decode fragment shader** reads its block with `texelFetch` and writes the decoded pixels into an FBO the size of the image.
-2. **Convert pass (if needed):** the convert shader's **texture variant** samples the decoded texture and writes into another FBO with the display `TextureFormat`, applying channel selection, depth conversion and range. It is skipped when the decoded texture is already display-ready, e.g. BC1/BC3/BC7 (RGBA8) or BC4 (mono, handled by swizzle).
-3. Intermediate textures and the encoded upload are freed. The last texture is the display texture.
-
-The decode and convert passes can't be merged when the decode is done by the hardware sampler, so they are kept separate. For shader-decoded codecs they could be fused later as an optimization.
-
-```cpp
-// render/gpu_passes/
-struct DecodePass { std::expected<Texture, Error> run(const Texture& encoded, const ImageInfo& info, GpuCodec codec); };
-
-/// One shader body (channel selection, depth conversion, range) with two input variants.
-struct ConvertPass {
-    // allocate the FBO texture (cleared to transparent) and build the input variant's program
-    std::expected<void, Error> init_raw(const TextureFormat& dst, Vec2i size, const DisplayParams& display);     // GpuConvert
-    std::expected<void, Error> init_texture(const TextureFormat& dst, Vec2i size, const DisplayParams& display); // GpuDecode (todo)
-    void from_raw_band(const RawBuffer& band, const PixelLayout& src, std::size_t first_row, std::size_t rows);
-    void from_texture(const Texture& decoded);
-    const Texture& target() const;                                                    // drawn while bands arrive
-    Texture finish();                                                                 // releases the FBO and the program
-};
-```
-
-The FBO formats must be color-renderable. GL 3.3 does not guarantee that for 3-channel or SNORM formats, so `renderable()` turns RGB into RGBA and SNORM into UNORM of the same depth (the conversion maps `range` to [0, 1], so nothing is lost). The convert shaders are built from several sources: `#version`, the include files, then the pass body.
 
 ### Mipmaps
 
@@ -402,7 +375,7 @@ Defaults come from the channel roles: `Gray` is replicated (swizzle), BGR is han
 | Changing | Fast mode | Normal mode |
 |---|---|---|
 | a reorder of the stored channels | new swizzle, instant | new tiles |
-| anything else (other channels, `range`) | re-run conversion from the source: GPU convert bands from the mmap, convert pass from the decoded data, or a new decode for `StreamUpload` | new tiles |
+| anything else (other channels, `range`) | re-run conversion from the source (`GpuConvert` reads bands from the mmap and `StreamUpload` decodes again) | new tiles |
 
 ## Load plan
 
@@ -421,21 +394,24 @@ struct LoadPlan {
     FastStrategy fast;      // valid if mode == Fast
     Level0Source level0;    // valid if mode == Normal
     TextureFormat texture;  // display texture (fast) or tile ring texture (normal)
+    std::size_t fast_bytes;
+    std::size_t band_bytes; // staging budget for GpuConvert
 };
 
 LoadPlan make_plan(const ImageInfo& info, const FormatCaps& caps, const GpuLimits& gpu, const Settings& s);
 ```
 
-Mode selection:
+Mode selection uses the selected fast strategy's texture format and includes the staging band for `GpuConvert`.
 
 ```cpp
-TextureFormat tex = choose_texture_format(info.layout, default_display(info.layout));
-std::size_t tex_bytes = info.width * info.height * tex.bytes_per_pixel() * 4 / 3;  // + mip chain
+plan.fast_bytes = info.width * info.height * tex.bytes_per_pixel() * 4 / 3; // + mip chain
+if (plan.fast == FastStrategy::GpuConvert) {
+    plan.band_bytes = gpu_convert_band_bytes(gpu);
+    plan.fast_bytes += std::min(plan.band_bytes, info.layout.stride * info.height);
+}
 bool fast = info.width  <= gpu.max_texture_size
          && info.height <= gpu.max_texture_size
-         && tex_bytes + transient_bytes(plan) <= settings.fast_mode_max_bytes;
-// transient_bytes: GpuDecode keeps encoded + decoded + converted textures alive during the passes,
-//                  GpuConvert only the staging band buffer
+         && plan.fast_bytes <= settings.fast_mode_max_bytes;
 if (settings.force_fast_mode)   fast = true;
 if (settings.force_normal_mode) fast = false;
 ```
@@ -447,7 +423,6 @@ Format capabilities:
 ```cpp
 struct FormatCaps {
     bool raw_mappable;   // pixels are stored uncompressed and can be read straight from the mmap
-    bool gpu_decodable;  // block-compressed: native GL support or a decode shader exists
     bool streamable;     // can decode top-to-bottom in row chunks
 };
 ```
@@ -467,11 +442,11 @@ Non-streamable formats still use `StreamUpload`: they emit a single chunk at the
 
 ### JPEG
 
-- **Strategy:** `StreamUpload`. JPEG can't use `GpuDecode`: its 8×8 blocks are independent only after entropy decoding, and the Huffman bitstream is sequential (a block's bits start where the previous one's end, and DC coefficients are delta-coded). Restart markers would allow independent segments, but many files have none. OpenGL has no hardware JPEG decode.
+- **Strategy:** `StreamUpload`.
 - **Decoder:** libjpeg-turbo, through the libjpeg API (`jpeg_read_scanlines`), not TurboJPEG (which only decodes the whole image at once). SIMD Huffman, IDCT and color conversion; covers baseline, progressive, arithmetic, lossless, 12-bit and CMYK files. It is a git submodule in `third_party/libjpeg-turbo` (pinned to a release tag), built with `ExternalProject_Add` (it refuses `add_subdirectory`) in Release, and linked statically. Its x86 SIMD code is NASM assembly: the build requires NASM (`REQUIRE_SIMD`) instead of silently falling back to the slower C code.
 - **`JpegSource`:**
   - `open()` reads the header: Gray, or RGB with `out_color_space = JCS_EXT_RGB` (from YCbCr or RGB), U8, top-down. CMYK/YCCK (libjpeg can't convert them to RGB) and 12/16-bit images are rejected here with a message. The file is memory-mapped and read with `jpeg_mem_src`.
-  - `caps()`: streamable; not raw-mappable, not GPU-decodable.
+  - `caps()` marks the source as streamable.
   - `decode()` emits bands of 64 rows (a multiple of every MCU height) and checks the `stop_token` between bands. Progressive (multi-scan) files are read whole by `jpeg_start_decompress` before the first row comes out, then emitted the same way.
   - Errors: libjpeg's `error_exit` is replaced by a handler that `longjmp`s back to a `setjmp` in `open()`/`decode()`, which return `std::expected`. Since a `longjmp` skips destructors, every C++ object of those functions is created before the `setjmp`. As with QOI, the complete rows of the failing band are emitted first.
   - Truncated files: libjpeg only warns (`JWRN_JPEG_EOF`) and fills the missing data. For single-scan files the warning is made fatal, so the rows not decoded stay transparent. Multi-scan files have every block from the first scans, so they are shown whole with less detail and the error is reported after the last row. Other warnings (corrupt data) are logged once and decoding goes on.
@@ -481,7 +456,7 @@ Non-streamable formats still use `StreamUpload`: they emit a single chunk at the
 
 ### PNG
 
-- **Strategy:** `StreamUpload`. The image data is one DEFLATE stream and every row is filtered against the previous one, so decoding is sequential: no `GpuDecode`.
+- **Strategy:** `StreamUpload`.
 - **Decoder:** [libspng](https://github.com/randy408/libspng) (git submodule in `third_party/libspng`, pinned to a release tag), chosen over libpng (slower, `setjmp` API) and Wuffs (faster, but its work buffer is the size of the whole image and it emits no rows before the end, which rules it out for normal mode). Its progressive API (`spng_decode_row`) emits one row at a time; its defilter code has SSE2 (x86) and NEON (arm64) paths. `spng.c` is compiled as the `spng` static target.
 - **zlib:** [zlib-ng](https://github.com/zlib-ng/zlib-ng) (submodule in `third_party/zlib-ng`, pinned to a release tag), built with `add_subdirectory` in zlib-compatible mode (`ZLIB_COMPAT`), static, without its tests. Inflate is most of the decode time; zlib-ng picks its SIMD code (SSE/AVX2/AVX-512, NEON) at runtime, so the binary stays portable. Both libraries are built with `-O2` in Debug builds too.
 - **`PngSource`:**
@@ -504,7 +479,7 @@ Non-streamable formats still use `StreamUpload`: they emit a single chunk at the
 
 ### TIFF
 
-- **Strategy:** an uncompressed image whose rows are stored back to back is **raw-mappable**, like BMP: `DirectUpload` when GL reads its layout (8/16-bit gray/RGB/RGBA, I8/I16, F16/F32, big-endian through `GL_UNPACK_SWAP_BYTES`), `GpuConvert` otherwise (U32/I32, more than 4 channels, a declared value range). Everything else is decoded by libtiff on the CPU (`StreamUpload`). TIFF codecs are sequential within a strip or tile (LZW, Deflate, JPEG, ...), so no `GpuDecode`.
+- **Strategy:** an uncompressed image whose rows are stored back to back is **raw-mappable**, like BMP: `DirectUpload` when GL reads its layout (8/16-bit gray/RGB/RGBA, I8/I16, F16/F32, big-endian through `GL_UNPACK_SWAP_BYTES`), `GpuConvert` otherwise (U32/I32, more than 4 channels, a declared value range). Everything else is decoded by libtiff on the CPU (`StreamUpload`).
 - **Libraries:** [libtiff](https://gitlab.com/libtiff/libtiff) and its codec libraries, git submodules pinned to release tags, all built in-tree with `add_subdirectory` and linked statically (`add_tiff()` in `CMakeLists.txt`):
   - zlib-ng (Deflate, PixarLog), libjpeg-turbo (JPEG 8 and 12-bit through its dual API, old JPEG), [zstd](https://github.com/facebook/zstd), liblzma from [xz](https://github.com/tukaani-project/xz), [libwebp](https://github.com/webmproject/libwebp), [LERC](https://github.com/Esri/lerc) (C++);
   - built into libtiff: LZW, PackBits, CCITT G3/G4, LogLuv, NeXT, ThunderScan.
@@ -548,7 +523,7 @@ Non-streamable formats still use `StreamUpload`: they emit a single chunk at the
 
 ### WebP
 
-- **Strategy:** `StreamUpload`. Lossy WebP is VP8 (sequential arithmetic coding, macroblocks predicted from their neighbours) and lossless is VP8L (entropy-coded, with transforms over the whole image): no `GpuDecode`.
+- **Strategy:** `StreamUpload`.
 - **Decoder:** [libwebp](https://github.com/webmproject/libwebp), the submodule libtiff uses too (`third_party/libwebp`, pinned to a release tag), built with `add_subdirectory` without its tools, static (`add_webp()` in `CMakeLists.txt`): `webp` (decoder, SIMD code picked at runtime) and `webpdemux` (animations).
 - **`WebpSource`:**
   - `open()` reads the features (`WebPGetFeatures`): size, alpha, animation. The layout is RGB8, or RGBA8 (straight alpha) when the image has transparency.
@@ -581,7 +556,6 @@ struct ImageSource {
     virtual FormatCaps caps() const = 0;
 
     virtual std::span<const std::uint8_t> mapped_pixels() { return {}; } // raw_mappable only
-    virtual std::span<const std::uint8_t> encoded_bytes() { return {}; } // gpu_decodable only
     virtual std::expected<void, Error> decode(RowSink& sink, std::stop_token stop) = 0;
 };
 ```
@@ -607,7 +581,6 @@ Decoding and pyramid building happen in a single pass: `PyramidBuilderSink` writ
  main thread (GL)    UploadQueue.pop() up to 64 MB per wake-up ──► glTexSubImage2D ──► image shader
                      DirectUpload: glTexSubImage2D from the mmap
                      GpuConvert: mmap band ──► RawBuffer ──► convert pass ──► FBO texture (band by band, once)
-                     GpuDecode: encoded upload ──► decode pass ──► convert pass (once)
                      mipmaps: MipmapBuilder, ~4 M texels of level blits per wake-up
                      ▲ woken by RGFW_stopCheckEvents() whenever something is queued
 ```
@@ -661,18 +634,14 @@ src/
                          texture_format.*  choose_texture_format, GL upload params (format/type/unpack)
     image_pass.*         textured quad + ViewTransform → screen
     gpu_passes/
-      codecs.*           GpuCodec → native GL format or decode shader
-      decode_pass.*      encoded blocks → decoded texture (FBO)
-      convert_pass.*     decoded texture or raw band → display texture (FBO)
+      convert_pass.*     raw band → display texture (FBO)
     fast_renderer.*      owns the display texture, picks the upload path, drives GpuConvert bands
     tiled_renderer.*     tile ring slots, posts the missing tiles, uploads them, draws the current/stale ring
     shaders/
       image.vert/.frag      final: sample the texture (today's main.vert/.frag)
-      fullscreen.vert       for the decode and convert passes
-      decode/bc*.frag ...   one decode shader per shader-decoded codec
+      fullscreen.vert       for the convert pass
       include/raw_fetch.glsl  fetch_bytes, read_sample, half→float
       include/convert.glsl  channel selection, depth conversion, range
-      convert_tex.frag      convert pass, decoded texture input
       convert_raw.frag      convert pass, raw buffer texture input
 tests/
   images/generate.py     test images for every pixel layout (uv run tests/images/generate.py)
@@ -698,6 +667,5 @@ window.set_renderer(session->renderer());                           // session o
 - **Normal mode latency:** panning past the ring's one-tile margin needs the newly exposed tiles (only those) from the CPU; zooming to another level or changing the display needs every tile of the new ring. The stale ring hides a level change, but newly exposed tiles of a pan stay empty until they arrive.
 - **Normal mode cache key:** the key is the file name and header, not the pixels: editing an image's pixels without changing its name or header (same size and format) reuses the old pyramid. Delete the `.pyr` (or use another `--cache-dir`) to rebuild it. Pyramids are never evicted: each one takes about 4/3 of the decoded image size on disk.
 - **Normal mode disk usage while building:** the whole `.pyr` is allocated up front (sparse on Windows); the build fails at the start with a clear message if the disk doesn't have room for it.
-- **GPU-decoded peak memory:** encoded, decoded and converted textures can coexist during the passes; `transient_bytes` accounts for it in the budget.
 - **Rows not loaded yet with RGB textures (fast mode):** the texture is cleared to transparent, but an RGB texture's swizzle forces alpha to 1, so missing rows show black instead of the background color (`StreamUpload` and `GpuConvert` while loading, a truncated file afterwards). Normal mode rings always have an alpha channel, so they don't have this problem.
 - **`GpuConvert` and 3 channels:** the convert pass renders into an FBO, so 3-channel results are stored as RGBA (RGB is not guaranteed renderable). Direct upload keeps true RGB textures.

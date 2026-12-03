@@ -15,22 +15,21 @@
 
 namespace enim {
 
-/// @brief Produces the display texture on the GPU: channel selection, depth conversion and range, written into an FBO.
-/// One shader body (include/convert.glsl) with an input variant per source: raw bytes (GpuConvert) or a decoded
-/// texture (GpuDecode, not implemented yet). Runs once at load time, never while rendering.
+/// @brief Applies channel selection, depth conversion and range mapping to raw rows during loading.
+/// Writes each band into the display texture attached to an FBO.
 struct ConvertPass {
     ConvertPass() = default;
     ConvertPass(const ConvertPass&) = delete;
     ConvertPass& operator=(const ConvertPass&) = delete;
     ~ConvertPass();
 
-    /// @brief Allocates the target texture (cleared to transparent) and its FBO, and builds the raw input program.
+    /// @brief Allocates the target texture (cleared to transparent) and its FBO, and builds the shader program.
     /// @param dst A color-renderable format (see renderable()).
-    std::expected<void, enim::Error> init_raw(const TextureFormat& dst, Vec2i size, const DisplayParams& display);
+    std::expected<void, enim::Error> init(const TextureFormat& dst, Vec2i size, const DisplayParams& display);
 
     /// @brief Converts a band of stored rows held in band, starting at storage row first_row, into the target.
     /// Leaves the default framebuffer bound and restores the viewport.
-    void from_raw_band(const RawBuffer& band, const PixelLayout& src, std::size_t first_row, std::size_t rows);
+    void convert_band(const RawBuffer& band, const PixelLayout& src, std::size_t first_row, std::size_t rows);
 
     /// @brief The target texture while it is being filled (level 0 only), to draw progressively.
     const Texture& target() const { return this->texture; }
@@ -41,7 +40,6 @@ struct ConvertPass {
   private:
     Texture texture;
     Framebuffer fbo;
-    DisplayParams display;
     GLuint program = 0;
     GLuint vao = 0; // empty: the fullscreen triangle comes from gl_VertexID
 };

@@ -12,7 +12,7 @@ namespace enim {
 struct WebpSource : public ImageSource {
     std::expected<void, enim::Error> open(const std::filesystem::path& path) override;
     const ImageInfo& info() const override { return this->image_info; }
-    FormatCaps caps() const override { return {.raw_mappable = false, .gpu_decodable = false, .streamable = true}; }
+    FormatCaps caps() const override { return {.streamable = true}; }
     /// @brief The RIFF header and every chunk before the image data, plus the header of the bitstream (dimensions).
     std::span<const std::uint8_t> header_bytes() const override;
     /// @brief Feeds the file to libwebp's incremental decoder piece by piece and emits the rows as they are decoded.

@@ -14,7 +14,6 @@ namespace enim {
 
 struct FormatCaps {
     bool raw_mappable = false;  // pixels are stored uncompressed and can be read straight from the mmap
-    bool gpu_decodable = false; // block-compressed: native GL support or a decode shader exists
     bool streamable = false;    // can decode top-to-bottom in row chunks
 };
 
@@ -32,8 +31,6 @@ struct ImageSource {
 
     /// @brief The pixel data as stored in the file (raw_mappable only), info().height rows of info().layout.stride bytes.
     virtual std::span<const std::uint8_t> mapped_pixels() { return {}; }
-    /// @brief The encoded pixel data (gpu_decodable only).
-    virtual std::span<const std::uint8_t> encoded_bytes() { return {}; }
 
     virtual std::expected<void, enim::Error> decode(RowSink& sink, std::stop_token stop) = 0;
 };

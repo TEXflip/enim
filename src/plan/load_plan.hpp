@@ -15,7 +15,6 @@ enum class Mode { Fast, Normal };
 enum class FastStrategy {
     DirectUpload, // uncompressed, GL-uploadable layout: glTexImage2D straight from the mmap
     GpuConvert,   // uncompressed, other layout: mmap bands -> buffer texture -> convert pass -> FBO texture
-    GpuDecode,    // encoded upload -> decode pass -> optional convert pass -> texture
     StreamUpload, // CPU decoder -> CPU convert -> glTexSubImage2D, progressive
 };
 
@@ -37,7 +36,7 @@ struct LoadPlan {
     Level0Source level0 = Level0Source::SourceMmap; // valid if mode == Normal
     DisplayParams display;
     TextureFormat texture;                          // display texture (fast) or frame texture (normal)
-    std::size_t fast_bytes = 0;                     // GPU memory fast mode needs: texture + mipmaps + transient
+    std::size_t fast_bytes = 0;                     // GPU memory fast mode needs: texture + mipmaps + any staging band
     std::size_t band_bytes = 0;                     // GpuConvert: staging buffer budget for one band of rows
 };
 
